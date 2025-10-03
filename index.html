@@ -1,0 +1,222 @@
+<!--
+Název: Rezervační systém pro Den otevřených dveří (HTML front-end + Google Apps Script back-end)
+Popis: Jednoduchá webová stránka, kde se učitelky zaregistrují na prohlídky (Meziboří / Most). Data se odesílají do Google Sheets přes nasazený Google Apps Script (Web App). Apps Script kontroluje duplicity (stejný datum, místo, čas) a zapíše rezervaci pouze jednou.
+
+Instrukce k nasazení (stručně):
+1) Otevřete Google Sheets -> Nový list -> pojmenujte list (např. "Rezervace").
+2) V menu: Extensions -> Apps Script. Vytvořte nový skript (Code.gs) a vložte kód uvedený níže v sekci "Google Apps Script (server)".
+3) V kódu upravte NÁZEV_LISTU pokud potřebujete. Uložte.
+4) Publish -> Deploy -> New deployment -> Select type: Web app. Access: "Anyone, even anonymous" (nebo vaše doména). Deploy -> zkopírujte URL (to bude GAS_WEB_APP_URL).
+5) V HTML souboru níže nahraďte hodnotu GAS_WEB_APP_URL za URL z kroku 4.
+6) Hostujte HTML (např. GitHub Pages, Váš web, nebo otevřete lokálně). Po odeslání formuláře se data uloží do Sheets.
+
+Bezpečnostní poznámka: Pokud chcete omezený přístup (přihlášení Google), použijte OAuth nebo v Apps Scriptu povolit přístup jen uživatelům ve vašem G Suite. Nastavení "Anyone, even anonymous" umožní zápis komukoli, kdo zná URL. Také můžete nasadit Apps Script jako službu vyžadující přihlášení a upravit klientský kód.
+-----------------------------------------------------------------
+
+----- HTML + JavaScript (front-end) -----
+Uložte jako např. index.html
+-->
+
+<!doctype html>
+<html lang="cs">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width,initial-scale=1">
+  <title>Rezervace - Den otevřených dveří</title>
+  <style>
+    body{font-family:system-ui,-apple-system,Segoe UI,Roboto,'Helvetica Neue',Arial;margin:18px;background:#f7f7fb}
+    .card{background:#fff;padding:18px;border-radius:10px;box-shadow:0 6px 18px rgba(0,0,0,0.06);max-width:720px;margin:12px auto}
+    label{display:block;margin-top:12px}
+    input,select,button{padding:8px 10px;margin-top:6px;width:100%;box-sizing:border-box}
+    .small{font-size:0.9rem;color:#444}
+    .row{display:flex;gap:12px}
+    .row > *{flex:1}
+    .center{display:flex;gap:12px;justify-content:center;margin-top:14px}
+    .success{color:green}
+    .error{color:#b00}
+  </style>
+</head>
+<body>
+  <div class="card">
+    <h2>Rezervace - Den otevřených dveří</h2>
+    <p class="small">Vyberte datum, místo a čas. Délka prohlídky: Meziboří 90 minut, Most 60 minut. Každý slot je jednorázový.</p>
+
+    <form id="resForm">
+      <label>Jméno učitelky / kontakt
+        <input required name="name" id="name" placeholder="Jméno a příjmení / e-mail nebo telefon">
+      </label>
+
+      <label>Vyberte datum
+        <select required id="dateSelect"></select>
+      </label>
+
+      <label>Místo
+        <select id="location" required>
+          <option value="Meziboří">Meziboří (90 min)</option>
+          <option value="Most">Most (60 min)</option>
+        </select>
+      </label>
+
+      <label>Čas (vyberte start prohlídky)
+        <select id="timeSelect" required></select>
+      </label>
+
+      <label>Poznámka (volitelně)
+        <input name="note" id="note" placeholder="Třeba počet dětí, speciální požadavky...">
+      </label>
+
+      <div class="center">
+        <button type="submit">Rezervovat</button>
+        <button type="button" id="clearBtn">Vymazat</button>
+      </div>
+
+      <p id="msg" class="small"></p>
+    </form>
+
+    <hr>
+    <h3>Dostupné časy (automaticky generované)</h3>
+    <p class="small">Časy jsou generovány mezi 8:00 a 14:00 podle délky prohlídky (Meziboří 90 min, Most 60 min).</p>
+  </div>
+
+  <script>
+    // NASTAVTE sem URL vašeho nasazeného Google Apps Script web app
+    const GAS_WEB_APP_URL = 'https://script.google.com/macros/s/AKfycbx3AvCbcBmPvc0W67ObtEvQzPXm1Ej9FAxQquXW_Pi9UKcDFYUnQeeflmxlBw19O6tXUQ/exec';
+
+    // Termíny (pevné podle zadání)
+    const DATES = [
+      {label: 'Den otevřených dveří #1/4 – 11.11.2025', value: '2025-11-11'},
+      {label: 'Den otevřených dveří #2/4 – 3.12.2025', value: '2025-12-03'},
+      {label: 'Den otevřených dveří #3/4 – 8.1.2026', value: '2026-01-08'},
+      {label: 'Den otevřených dveří #4/4 – 24.1.2026', value: '2026-01-24'}
+    ];
+
+    const START = 8*60; // 8:00 v minutách
+    const END = 14*60;  // 14:00
+
+    const dateSelect = document.getElementById('dateSelect');
+    const timeSelect = document.getElementById('timeSelect');
+    const locationSelect = document.getElementById('location');
+    const msg = document.getElementById('msg');
+
+    // naplnit data
+    DATES.forEach(d => {
+      const opt = document.createElement('option');
+      opt.value = d.value; opt.textContent = d.label;
+      dateSelect.appendChild(opt);
+    });
+
+    function minutesToHHMM(m){
+      const hh = Math.floor(m/60).toString().padStart(2,'0');
+      const mm = (m%60).toString().padStart(2,'0');
+      return hh+":"+mm;
+    }
+
+    function generateTimes(){
+      const loc = locationSelect.value;
+      const duration = loc === 'Meziboří' ? 90 : 60; // v minutách
+      timeSelect.innerHTML = '';
+      // Vygenerujeme start times tak, aby celý slot skončil nejpozději v END
+      for(let start = START; start + duration <= END; start += duration){
+        const opt = document.createElement('option');
+        opt.value = minutesToHHMM(start);
+        opt.textContent = minutesToHHMM(start) + ' – (' + duration + ' min)';
+        timeSelect.appendChild(opt);
+      }
+    }
+
+    // při změně místa regenerovat časy
+    locationSelect.addEventListener('change', generateTimes);
+    // inicializace
+    generateTimes();
+
+    // Odeslání rezervace
+    document.getElementById('resForm').addEventListener('submit', async (e)=>{
+      e.preventDefault();
+      msg.textContent = '';
+      const payload = {
+        name: document.getElementById('name').value.trim(),
+        date: dateSelect.value,
+        dateLabel: dateSelect.options[dateSelect.selectedIndex].text,
+        location: locationSelect.value,
+        startTime: timeSelect.value,
+        note: document.getElementById('note').value.trim(),
+        timestamp: new Date().toISOString()
+      };
+
+      if(GAS_WEB_APP_URL === 'REPLACE_WITH_YOUR_GAS_WEB_APP_URL'){
+        msg.textContent = 'Chyba: NEBYLA NASTAVENA URL Apps Script web app. Nahraďte proměnnou GAS_WEB_APP_URL.';
+        msg.className = 'error';
+        return;
+      }
+
+      function doGet(e) {
+  return ContentService
+    .createTextOutput("Rezervační API běží. Odesílejte data metodou POST.")
+    .setMimeType(ContentService.MimeType.TEXT);
+}
+
+      try{
+        const res = await fetch(GAS_WEB_APP_URL, {
+          method: 'POST',
+          headers: {'Content-Type':'application/json'},
+          body: JSON.stringify(payload)
+        });
+        const data = await res.json();
+        if(res.ok && data.success){
+          msg.textContent = data.message || 'Rezervace uložena.';
+          msg.className = 'success';
+          document.getElementById('resForm').reset();
+          generateTimes();
+        } else {
+          msg.textContent = data.message || 'Chyba při ukládání.';
+          msg.className = 'error';
+        }
+      }catch(err){
+        msg.textContent = 'Chyba komunikace: ' + err.message;
+        msg.className = 'error';
+      }
+    });
+
+    document.getElementById('clearBtn').addEventListener('click', ()=>{
+      document.getElementById('resForm').reset();
+      generateTimes();
+      msg.textContent = '';
+    });
+  </script>
+
+<!--
+----- Dokument (návod + pravidla) -----
+Tento text můžete zkopírovat do PDF nebo DOCX a dát učitelkám.
+
+Název: Instrukce pro rezervaci - Den otevřených dveří
+
+1) Termíny a časy
+- Den otevřených dveří #1/4 – 11.11.2025 (8:00–14:00)
+- Den otevřených dveří #2/4 – 3.12.2025 (8:00–14:00)
+- Den otevřených dveří #3/4 – 8.1.2026 (8:00–14:00)
+- Den otevřených dveří #4/4 – 24.1.2026 (8:00–14:00)
+
+2) Místa a délka prohlídky
+- Meziboří: 90 minut
+- Most: 60 minut
+
+3) Jak rezervovat
+- Otevřete rezervační formulář.
+- Vyplňte jméno a kontaktní údaje.
+- Vyberte datum, místo a dostupný čas (start prohlídky).
+- Klikněte "Rezervovat".
+
+4) Pravidla
+- Každý konkrétní časový slot (datum + místo + čas) může být obsazen pouze jednou.
+- Pokud bude slot obsazen, při pokusu o rezervaci obdržíte upozornění, že "Vybraný čas již je obsazen.".
+- Pro změnu či zrušení rezervace kontaktujte administrátora (uvedete kontakt).
+
+5) Poznámky pro správce
+- Doporučené nastavení Apps Script: při nasazení zvolit přístup "Only myself" nebo "Anyone within domain" podle bezpečnosti.
+- List v Google Sheets obsahuje hlavičku: Timestamp, Name, Date, DateLabel, Location, StartTime, Note
+
+Konec dokumentu.
+-->
+
+</body>
+</html>
